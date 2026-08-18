@@ -9,12 +9,12 @@ Run it from the 6_mcp directory so it shares the engine's accounts.db:
     uv run uvicorn backend.api:app --port 8000
 """
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 
-from backend import market
+from backend import alpaca_broker, market
 from backend.accounts import Account
 from backend.database import read_log
-from backend.trading_floor import names, lastnames, short_model_names
+from backend.trading_floor import TRADER_NAME, MODEL_NAME
 
 # Mirrors the log colours in demo/ so the frontend reproduces the same panel.
 LOG_COLORS = {
@@ -27,12 +27,6 @@ LOG_COLORS = {
 }
 DEFAULT_LOG_COLOR = "#87CEEB"
 
-roster = [
-    {"name": name, "lastname": lastname, "model_name": model_name}
-    for name, lastname, model_name in zip(names, lastnames, short_model_names)
-]
-roster_by_name = {trader["name"].lower(): trader for trader in roster}
-
 app = FastAPI(title="Trading Floor")
 
 
@@ -44,11 +38,18 @@ def average_cost(account: Account, symbol: str) -> float:
 
 
 def holdings_detail(account: Account) -> list[dict]:
-    """Current holdings enriched with price, market value and unrealised profit."""
+    """Current holdings enriched with price, market value, unrealised profit,
+    and real Alpaca asset metadata (exchange, asset class, tradability)."""
     details = []
     for symbol, quantity in account.holdings.items():
         price = market.get_share_price(symbol)
         cost = average_cost(account, symbol)
+        try:
+            asset = alpaca_broker.get_asset_info(symbol)
+        except Exception:
+            # Missing Alpaca creds, a rate limit, or a network hiccup shouldn't
+            # take down the whole read-only dashboard — just omit the fields.
+            asset = {}
         details.append(
             {
                 "symbol": symbol,
@@ -57,22 +58,14 @@ def holdings_detail(account: Account) -> list[dict]:
                 "avg_cost": cost,
                 "market_value": price * quantity,
                 "unrealized_pnl": (price - cost) * quantity,
+                "exchange": asset.get("exchange"),
+                "asset_class": asset.get("asset_class"),
+                "tradable": asset.get("tradable"),
+                "fractionable": asset.get("fractionable"),
+                "shortable": asset.get("shortable"),
             }
         )
     return details
-
-
-def require_trader(name: str) -> dict:
-    trader = roster_by_name.get(name.lower())
-    if not trader:
-        raise HTTPException(status_code=404, detail=f"Unknown trader {name}")
-    return trader
-
-
-@app.get("/api/traders")
-def get_traders() -> list[dict]:
-    """The four traders on the floor."""
-    return roster
 
 
 @app.get("/api/market")
@@ -82,17 +75,15 @@ def get_market() -> dict:
     return {"source": source, "is_market_open": market.is_market_open()}
 
 
-@app.get("/api/traders/{name}")
-def get_trader(name: str) -> dict:
-    """A trader's full state: value, profit, holdings, transactions and history."""
-    trader = require_trader(name)
-    account = Account.get(name)
+@app.get("/api/trader")
+def get_trader() -> dict:
+    """The trader's full state: value, profit, holdings, transactions and history."""
+    account = Account.get()
     holdings = holdings_detail(account)
     portfolio_value = account.balance + sum(h["market_value"] for h in holdings)
     return {
-        "name": trader["name"],
-        "lastname": trader["lastname"],
-        "model_name": trader["model_name"],
+        "name": TRADER_NAME,
+        "model_name": MODEL_NAME,
         "balance": account.balance,
         "strategy": account.strategy,
         "portfolio_value": portfolio_value,
@@ -103,11 +94,10 @@ def get_trader(name: str) -> dict:
     }
 
 
-@app.get("/api/traders/{name}/logs")
-def get_trader_logs(name: str, last_n: int = 13) -> list[dict]:
+@app.get("/api/trader/logs")
+def get_trader_logs(last_n: int = 13) -> list[dict]:
     """Recent trace and account log lines, oldest first, with their panel colour."""
-    require_trader(name)
-    rows = list(read_log(name, last_n))
+    rows = list(read_log(TRADER_NAME, last_n))
     return [
         {"datetime": ts, "type": kind, "message": message, "color": LOG_COLORS.get(kind, DEFAULT_LOG_COLOR)}
         for ts, kind, message in rows
